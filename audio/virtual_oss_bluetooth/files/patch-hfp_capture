@@ -29,8 +29,8 @@
  
 @@ -55,6 +56,8 @@
  
- static struct bt_config bt_play_cfg;
- static struct bt_config bt_rec_cfg;
+ static struct bt_config bt_play_cfg = { .hc = -1, .fd = -1 };
+ static struct bt_config bt_rec_cfg = { .hc = -1, .fd = -1 };
 +static bool bt_rec_hfp;
 +static bool bt_play_hfp;
  
@@ -62,7 +62,7 @@
  
  	switch (cfg->codec) {
  	case CODEC_SBC:
-@@ -619,6 +634,10 @@
+@@ -622,6 +637,10 @@
  	struct bt_config *cfg = pbe->arg;
  	int retval;
  
@@ -73,7 +73,7 @@
  	bt_init_cfg(cfg);
  
  	retval = bt_open(pbe, devname, samplerate, bufsize, pchannels, pformat,
-@@ -634,6 +653,10 @@
+@@ -637,6 +656,10 @@
  {
  	struct bt_config *cfg = pbe->arg;
  	int retval;
@@ -84,7 +84,7 @@
  
  	bt_init_cfg(cfg);
  
-@@ -764,6 +787,8 @@
+@@ -767,6 +790,8 @@
  static int
  bt_rec_transfer(struct voss_backend *pbe, void *ptr, int len)
  {
@@ -93,7 +93,7 @@
  	return (bt_receive(pbe->arg, ptr, len, 1));
  }
  
-@@ -1019,6 +1044,9 @@
+@@ -1022,6 +1047,9 @@
  {
  	struct bt_config *cfg = pbe->arg;
  
@@ -103,7 +103,7 @@
  	switch (cfg->codec) {
  	case CODEC_SBC:
  		return (bt_play_sbc_transfer(pbe, ptr, len));
-@@ -1040,7 +1068,8 @@
+@@ -1043,7 +1071,8 @@
  static void
  bt_play_delay(struct voss_backend *pbe __unused, int *pdelay)
  {
