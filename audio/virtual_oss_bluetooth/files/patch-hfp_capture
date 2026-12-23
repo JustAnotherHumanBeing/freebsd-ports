@@ -1,0 +1,2259 @@
+--- Makefile.orig
++++ Makefile
+@@ -1,10 +1,16 @@
+ SHLIB_NAME= 	voss_bt.so
+ 
+ SRCS=		bt.c \
++		hfp.c \
++		hfp_control.c \
++		hfp_msbc.c \
+ 		avdtp.c \
+ 		sbc_encode.c
+ 
+ LIBADD=		bluetooth sdp
++CFLAGS+= -I${LOCALBASE:U/usr/local}/include
++LDFLAGS+= -L${LOCALBASE:U/usr/local}/lib
++LDADD+= -lavcodec -lavutil
+ 
+ .if defined(HAVE_LIBAV)
+ CFLAGS+=	-I${LOCALBASE:U/usr/local}/include -DHAVE_LIBAV
+--- bt.c.orig
++++ bt.c
+@@ -45,6 +45,7 @@
+ 
+ #include "avdtp_signal.h"
+ #include "bt.h"
++#include "hfp.h"
+ 
+ #define	DPRINTF(...) printf("backend_bt: " __VA_ARGS__)
+ 
+@@ -55,6 +56,8 @@
+ 
+ static struct bt_config bt_play_cfg;
+ static struct bt_config bt_rec_cfg;
++static bool bt_rec_hfp;
++static bool bt_play_hfp;
+ 
+ int
+ bt_receive(struct bt_config *cfg, void *ptr, int len, int use_delay)
+@@ -180,6 +183,12 @@
+ {
+ 	struct bt_config *cfg = pbe->arg;
+ 
++	if (bt_play_hfp) {
++		hfp_play_close();
++		bt_play_hfp = false;
++		return;
++	}
++
+ 	switch (cfg->codec) {
+ 	case CODEC_SBC:
+ 		if (cfg->handle.sbc_enc == NULL)
+@@ -208,6 +217,12 @@
+ bt_rec_close(struct voss_backend *pbe)
+ {
+ 	struct bt_config *cfg = pbe->arg;
++
++	if (bt_rec_hfp) {
++		hfp_close();
++		bt_rec_hfp = false;
++		return;
++	}
+ 
+ 	switch (cfg->codec) {
+ 	case CODEC_SBC:
+@@ -619,6 +634,10 @@
+ 	struct bt_config *cfg = pbe->arg;
+ 	int retval;
+ 
++	bt_rec_hfp = hfp_is_endpoint(devname);
++	if (bt_rec_hfp)
++		return (hfp_open(devname, samplerate, pchannels, pformat));
++
+ 	bt_init_cfg(cfg);
+ 
+ 	retval = bt_open(pbe, devname, samplerate, bufsize, pchannels, pformat,
+@@ -634,6 +653,10 @@
+ {
+ 	struct bt_config *cfg = pbe->arg;
+ 	int retval;
++
++	bt_play_hfp = hfp_is_endpoint(devname);
++	if (bt_play_hfp)
++		return (hfp_play_open(devname, samplerate, pchannels, pformat));
+ 
+ 	bt_init_cfg(cfg);
+ 
+@@ -764,6 +787,8 @@
+ static int
+ bt_rec_transfer(struct voss_backend *pbe, void *ptr, int len)
+ {
++	if (bt_rec_hfp)
++		return (hfp_transfer(ptr, len));
+ 	return (bt_receive(pbe->arg, ptr, len, 1));
+ }
+ 
+@@ -1019,6 +1044,9 @@
+ {
+ 	struct bt_config *cfg = pbe->arg;
+ 
++	if (bt_play_hfp)
++		return (hfp_play_transfer(ptr, len));
++
+ 	switch (cfg->codec) {
+ 	case CODEC_SBC:
+ 		return (bt_play_sbc_transfer(pbe, ptr, len));
+@@ -1040,7 +1068,8 @@
+ static void
+ bt_play_delay(struct voss_backend *pbe __unused, int *pdelay)
+ {
+-	/* TODO */
++	/* HFP playback is paced by the capture clock. A zero queue delay would
++	 * make virtual_oss duplicate each empty-queue block as jitter correction. */
+ 	*pdelay = -1;
+ }
+ 
+--- hfp.c.orig
++++ hfp.c
+@@ -0,0 +1,1443 @@
++/* SPDX-License-Identifier: BSD-2-Clause */
++
++#include <sys/types.h>
++#include <sys/event.h>
++#include <sys/socket.h>
++#include <sys/soundcard.h>
++
++#define	L2CAP_SOCKET_CHECKED
++#include <bluetooth.h>
++#include <err.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <signal.h>
++#include <stdint.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "hfp.h"
++#include "hfp_control.h"
++#include "hfp_msbc.h"
++
++/* Local kernel API; old kernels reject this option before audio setup. */
++#ifndef SO_SCO_CODEC
++#define SO_SCO_CODEC 3
++#define SO_SCO_PKT_STATUS 4
++#define SCO_CODEC_MSBC 2
++#endif
++
++#define	HFP_ENDPOINT		"/dev/bluetooth/hfp/"
++#define	HFP_CALL_ENDPOINT	"/dev/bluetooth/hfpc/"
++#define	HFP_CONTROL_QUEUE	8192
++#define	HFP_AUDIO_PACKET	255
++#define	HFP_OUTPUT_PACKETS	32
++#define	HFP_PLAYBACK_BYTES	8192
++#define	HFP_CONNECT_MS		20000
++#define	HFP_SLC_MS		20000
++#define	HFP_CALL_CONTROL_QUIET_MS	1000
++#define	HFP_SCO_CONNECT_MS	10000
++#define	HFP_READ_STALL_MS	5000
++#define	HFP_DISCONNECT_MS	3000
++#define	HFP_POLL_MS		100
++
++struct hfp_runtime {
++	int rfcomm;
++	int sco;
++	int hci;
++	int signal_fd;
++	int anchor_fd;
++	int security_fd;
++	bool running;
++	bool stopping;
++	bool restore_flow;
++	bool sco_submitted;
++	bool sco_connected;
++	bool playback;
++	bdaddr_t remote;
++	uint8_t channel;
++	uint8_t previous_flow;
++	uint16_t mtu;
++	struct hfp_control control;
++	struct hfp_msbc codec;
++	uint8_t control_output[HFP_CONTROL_QUEUE];
++	size_t control_offset;
++	size_t control_length;
++	uint16_t output_length[HFP_OUTPUT_PACKETS];
++	uint8_t output[HFP_OUTPUT_PACKETS][HFP_AUDIO_PACKET];
++	size_t output_head;
++	size_t output_count;
++	uint8_t playback_data[HFP_PLAYBACK_BYTES];
++	size_t playback_head;
++	size_t playback_length;
++	uint8_t input[HFP_MSBC_MAX_PCM_BYTES];
++	size_t input_offset;
++	size_t input_length;
++	int64_t last_input_ms;
++	int64_t volume_sync_ms;
++};
++
++static struct hfp_runtime hfp = {
++	.rfcomm = -1, .sco = -1, .hci = -1, .signal_fd = -1,
++	.anchor_fd = -1, .security_fd = -1
++};
++static ng_hci_node_con_ep hfp_connections[NG_HCI_MAX_CON_NUM];
++
++static int64_t
++hfp_now_ms(void)
++{
++	struct timespec now;
++
++	if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
++		return (-1);
++	return ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000);
++}
++
++static int
++hfp_watch_signals(void)
++{
++	struct kevent changes[2];
++	const struct timespec zero = { 0, 0 };
++
++	hfp.signal_fd = kqueue();
++	if (hfp.signal_fd < 0)
++		return (-1);
++	if (fcntl(hfp.signal_fd, F_SETFD, FD_CLOEXEC) < 0)
++		return (-1);
++	EV_SET(&changes[0], SIGINT, EVFILT_SIGNAL, EV_ADD | EV_CLEAR, 0, 0, NULL);
++	EV_SET(&changes[1], SIGTERM, EVFILT_SIGNAL, EV_ADD | EV_CLEAR, 0, 0, NULL);
++	/* Observe signals without replacing the host's existing handlers. */
++	return (kevent(hfp.signal_fd, changes, 2, NULL, 0, &zero));
++}
++
++static int
++hfp_cancelled(void)
++{
++	struct kevent events[2];
++	const struct timespec zero = { 0, 0 };
++	int count, i;
++
++	if (hfp.signal_fd >= 0 && !hfp.stopping) {
++		do {
++			count = kevent(hfp.signal_fd, NULL, 0, events, 2, &zero);
++		} while (count < 0 && errno == EINTR);
++		if (count < 0)
++			return (-1);
++		for (i = 0; i < count; i++) {
++			if (events[i].filter == EVFILT_SIGNAL &&
++			    (events[i].ident == SIGINT || events[i].ident == SIGTERM))
++				hfp.stopping = true;
++		}
++	}
++	if (hfp.stopping) {
++		errno = ECANCELED;
++		return (-1);
++	}
++	return (0);
++}
++
++/* A zero deadline means one nonblocking service pass. */
++static int
++hfp_poll(struct pollfd *fds, nfds_t count, int64_t deadline)
++{
++	int64_t now, remaining;
++	int result, timeout;
++
++	for (;;) {
++		if (hfp_cancelled() < 0)
++			return (-1);
++		timeout = 0;
++		if (deadline != 0) {
++			now = hfp_now_ms();
++			if (now < 0)
++				return (-1);
++			remaining = deadline - now;
++			if (remaining <= 0) {
++				errno = ETIMEDOUT;
++				return (-1);
++			}
++			timeout = remaining < HFP_POLL_MS ?
++			    (int)remaining : HFP_POLL_MS;
++		}
++		result = poll(fds, count, timeout);
++		if (hfp_cancelled() < 0)
++			return (-1);
++		if (result >= 0 || errno != EINTR)
++			return (result);
++	}
++}
++
++bool
++hfp_is_endpoint(const char *name)
++{
++	return (name != NULL && (strncmp(name, HFP_ENDPOINT,
++	    sizeof(HFP_ENDPOINT) - 1) == 0 ||
++	    strncmp(name, HFP_CALL_ENDPOINT, sizeof(HFP_CALL_ENDPOINT) - 1) == 0 ||
++	    strcmp(name, "/dev/bluetooth/hfp") == 0 ||
++	    strcmp(name, "/dev/bluetooth/hfpc") == 0));
++}
++
++static bool
++hfp_call_endpoint(const char *name)
++{
++	return (name != NULL && strncmp(name, HFP_CALL_ENDPOINT,
++	    sizeof(HFP_CALL_ENDPOINT) - 1) == 0);
++}
++
++static bool
++hfp_hex(unsigned char c)
++{
++	return ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
++	    (c >= 'A' && c <= 'F'));
++}
++
++static int
++hfp_endpoint(const char *name, bdaddr_t *remote, uint8_t *channel)
++{
++	struct hostent *host;
++	const char *first, *last, *p;
++	char address[256];
++	size_t length, i;
++	unsigned int value;
++	bool numeric;
++
++	if (hfp_call_endpoint(name))
++		first = name + sizeof(HFP_CALL_ENDPOINT) - 1;
++	else if (name != NULL && strncmp(name, HFP_ENDPOINT,
++	    sizeof(HFP_ENDPOINT) - 1) == 0)
++		first = name + sizeof(HFP_ENDPOINT) - 1;
++	else
++		goto invalid;
++	last = strrchr(first, '/');
++	if (last == NULL || last == first)
++		goto invalid;
++	length = (size_t)(last - first);
++	if (length >= sizeof(address))
++		goto invalid;
++	memcpy(address, first, length);
++	address[length] = '\0';
++	p = last + 1;
++	if (p[0] < '0' || p[0] > '9' || strlen(p) > 2)
++		goto invalid;
++	value = 0;
++	while (*p != '\0') {
++		if (*p < '0' || *p > '9')
++			goto invalid;
++		value = value * 10 + (unsigned int)(*p++ - '0');
++	}
++	if (value == 0 || value > 30)
++		goto invalid;
++	numeric = strchr(address, ':') != NULL;
++	for (i = 0; i < length; i++) {
++		if (numeric) {
++			if (length != 17 || (i % 3 == 2 ? address[i] != ':' :
++			    !hfp_hex((unsigned char)address[i])))
++				goto invalid;
++		} else if (!((address[i] >= 'A' && address[i] <= 'Z') ||
++		    (address[i] >= 'a' && address[i] <= 'z') ||
++		    (address[i] >= '0' && address[i] <= '9') ||
++		    address[i] == '_' || address[i] == '-' || address[i] == '.'))
++			goto invalid;
++	}
++	if (numeric) {
++		if (!bt_aton(address, remote))
++			goto invalid;
++	} else {
++		/* libbluetooth resolves this name from /etc/bluetooth/hosts. */
++		host = bt_gethostbyname(address);
++		if (host == NULL || host->h_addrtype != AF_BLUETOOTH ||
++		    host->h_length != sizeof(*remote) || host->h_addr_list == NULL ||
++		    host->h_addr_list[0] == NULL) {
++			errno = ENOENT;
++			return (-1);
++		}
++		memcpy(remote, host->h_addr_list[0], sizeof(*remote));
++	}
++	if (bdaddr_any(remote))
++		goto invalid;
++	*channel = (uint8_t)value;
++	return (0);
++
++invalid:
++	errno = EINVAL;
++	return (-1);
++}
++
++static int
++hfp_socket(int type, int protocol)
++{
++	int fd, enabled;
++
++	fd = socket(PF_BLUETOOTH, type | SOCK_NONBLOCK | SOCK_CLOEXEC, protocol);
++	if (fd < 0)
++		return (-1);
++	enabled = 1;
++	if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled,
++	    sizeof(enabled)) < 0) {
++		int saved = errno;
++		close(fd);
++		errno = saved;
++		return (-1);
++	}
++	return (fd);
++}
++
++static int
++hfp_queue_response(void *context, const char *response, size_t length)
++{
++	struct hfp_runtime *runtime = context;
++
++	if (length > sizeof(runtime->control_output) - runtime->control_length) {
++		errno = ENOBUFS;
++		return (-1);
++	}
++	if (runtime->control_offset != 0) {
++		memmove(runtime->control_output,
++		    runtime->control_output + runtime->control_offset,
++		    runtime->control_length);
++		runtime->control_offset = 0;
++	}
++	memcpy(runtime->control_output + runtime->control_length, response, length);
++	runtime->control_length += length;
++	return (0);
++}
++
++static int
++hfp_flush_control(void)
++{
++	ssize_t result;
++
++	while (hfp.control_length != 0) {
++		if (hfp_cancelled() < 0)
++			return (-1);
++		result = send(hfp.rfcomm, hfp.control_output + hfp.control_offset,
++		    hfp.control_length, 0);
++		if (result < 0) {
++			if (errno == EINTR)
++				continue;
++			if (errno == EAGAIN || errno == EWOULDBLOCK)
++				return (0);
++			return (-1);
++		}
++		if (result == 0) {
++			errno = EPIPE;
++			return (-1);
++		}
++		hfp.control_offset += (size_t)result;
++		hfp.control_length -= (size_t)result;
++	}
++	hfp.control_offset = 0;
++	return (0);
++}
++
++static void
++hfp_control_pollfd(struct pollfd *fd)
++{
++	memset(fd, 0, sizeof(*fd));
++	fd->fd = hfp.rfcomm;
++	fd->events = POLLIN;
++	if (hfp.control_length != 0)
++		fd->events |= POLLOUT;
++}
++
++static int
++hfp_service_control(short events)
++{
++	uint8_t input[1024];
++	ssize_t length;
++
++	if (events & (POLLERR | POLLHUP | POLLNVAL)) {
++		errno = ECONNRESET;
++		return (-1);
++	}
++	if ((events & POLLOUT) && hfp_flush_control() < 0)
++		return (-1);
++	if (events & POLLIN) {
++		length = recv(hfp.rfcomm, input, sizeof(input), 0);
++		if (length < 0) {
++			if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
++				return (0);
++			return (-1);
++		}
++		if (length == 0) {
++			errno = ECONNRESET;
++			return (-1);
++		}
++		if (hfp_control_feed(&hfp.control, input, (size_t)length,
++		    hfp_queue_response, &hfp) < 0)
++			return (-1);
++		return (hfp_flush_control());
++	}
++	return (0);
++}
++
++/* Call mode declares its intent in the input endpoint because virtual_oss
++ * opens input before output. Finish sending the call indication before
++ * submitting SCO setup; capture-only endpoints keep their original behavior. */
++static int
++hfp_announce_call(void)
++{
++	struct pollfd fd;
++	int64_t deadline;
++
++	deadline = hfp_now_ms();
++	if (deadline < 0)
++		return (-1);
++	deadline += HFP_SLC_MS;
++	if (hfp_control_set_call(&hfp.control, true,
++	    hfp_queue_response, &hfp) < 0 || hfp_flush_control() < 0)
++		return (-1);
++	while (hfp.control_length != 0) {
++		hfp_control_pollfd(&fd);
++		if (hfp_poll(&fd, 1, deadline) < 0 ||
++		    hfp_service_control(fd.revents) < 0)
++			return (-1);
++	}
++	return (0);
++}
++
++/* send() accepting a call indication only queues it for RFCOMM transmission.
++ * Allow a quiet interval for the HF's startup commands and our replies before
++ * starting the bandwidth-intensive HV1 connection. Service control throughout
++ * the interval and bound incomplete commands or blocked replies by one absolute
++ * deadline. Capture-only mode keeps its established startup sequence. */
++static int
++hfp_settle_call_control(void)
++{
++	struct pollfd fd;
++	int64_t now, activity, deadline;
++
++	activity = hfp_now_ms();
++	if (activity < 0)
++		return (-1);
++	deadline = activity + HFP_SLC_MS;
++	for (;;) {
++		now = hfp_now_ms();
++		if (now < 0 || hfp_cancelled() < 0)
++			return (-1);
++		if (now >= deadline) {
++			errno = ETIMEDOUT;
++			return (-1);
++		}
++		if (hfp.control_length == 0 && hfp.control.line_length == 0 &&
++		    !hfp.control.discarding &&
++		    now - activity >= HFP_CALL_CONTROL_QUIET_MS)
++			return (0);
++		hfp_control_pollfd(&fd);
++		if (hfp_poll(&fd, 1, deadline) < 0 ||
++		    hfp_service_control(fd.revents) < 0)
++			return (-1);
++		if (fd.revents != 0) {
++			activity = hfp_now_ms();
++			if (activity < 0)
++				return (-1);
++		}
++	}
++}
++
++static int
++hfp_connect(int fd, const struct sockaddr *address, socklen_t length,
++    int timeout_ms, bool service_control)
++{
++	struct pollfd fds[2];
++	socklen_t error_length;
++	int64_t now, deadline;
++	int result, error;
++	nfds_t count;
++
++	now = hfp_now_ms();
++	if (now < 0 || hfp_cancelled() < 0)
++		return (-1);
++	deadline = now + timeout_ms;
++	if (connect(fd, address, length) == 0) {
++		if (service_control)
++			hfp.sco_submitted = hfp.sco_connected = true;
++		return (hfp_cancelled());
++	}
++	if (errno != EINPROGRESS && errno != EALREADY && errno != EINTR)
++		return (-1);
++	if (service_control)
++		hfp.sco_submitted = true;
++	for (;;) {
++		memset(fds, 0, sizeof(fds));
++		fds[0].fd = fd;
++		fds[0].events = POLLOUT;
++		count = 1;
++		if (service_control) {
++			hfp_control_pollfd(&fds[1]);
++			count++;
++		}
++		result = hfp_poll(fds, count, deadline);
++		if (result < 0)
++			return (-1);
++		if (service_control && hfp_service_control(fds[1].revents) < 0)
++			return (-1);
++		if (fds[0].revents != 0) {
++			error_length = sizeof(error);
++			if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error,
++			    &error_length) < 0)
++				return (-1);
++			if (error_length != sizeof(error) ||
++			    (error == 0 && (fds[0].revents &
++			    (POLLERR | POLLHUP | POLLNVAL))))
++				error = ECONNREFUSED;
++			if (error != 0) {
++				errno = error;
++				return (-1);
++			}
++			if (fds[0].revents & POLLOUT) {
++				if (service_control)
++					hfp.sco_connected = true;
++				return (hfp_cancelled());
++			}
++		}
++	}
++}
++
++/* Authenticate the selected BR/EDR ACL before creating its RFCOMM channel.
++ * Pairing and key storage remain the responsibility of hcsecd/the administrator.
++ * This socket subscribes to metadata only, never PIN or link-key events. */
++#define HFP_AUTH_OPCODE NG_HCI_OPCODE(NG_HCI_OGF_LINK_CONTROL, NG_HCI_OCF_AUTH_REQ)
++#define HFP_ENCRYPT_OPCODE NG_HCI_OPCODE(NG_HCI_OGF_LINK_CONTROL, NG_HCI_OCF_SET_CON_ENCRYPTION)
++#define HFP_SECURITY_EVENTS 512
++
++struct hfp_security_exchange {
++	uint16_t opcode;
++	uint16_t handle;
++	bool status_seen;
++	bool completion_seen;
++};
++
++static uint16_t
++hfp_get16(const uint8_t *p)
++{
++	return ((uint16_t)p[0] | (uint16_t)p[1] << 8);
++}
++
++static int
++hfp_peer_acl(const bdaddr_t *remote, uint16_t *handle, uint8_t *encryption,
++    bool selected)
++{
++	struct ng_btsocket_hci_raw_con_list list;
++	ng_hci_node_con_ep *entry;
++	uint32_t i, matches = 0;
++
++	if (hfp_cancelled() < 0)
++		return (-1);
++	memset(&list, 0, sizeof(list));
++	list.num_connections = NG_HCI_MAX_CON_NUM;
++	list.connections = hfp_connections;
++	if (ioctl(hfp.security_fd, SIOC_HCI_RAW_NODE_GET_CON_LIST, &list) < 0 ||
++	    hfp_cancelled() < 0)
++		return (-1);
++	if (list.num_connections >= NG_HCI_MAX_CON_NUM) {
++		errno = EOVERFLOW;
++		return (-1);
++	}
++	for (i = 0; i < list.num_connections; i++) {
++		entry = &list.connections[i];
++		if (selected && entry->con_handle == *handle &&
++		    (entry->link_type != NG_HCI_LINK_ACL ||
++		    memcmp(&entry->bdaddr, remote, sizeof(*remote)) != 0)) {
++			errno = ENOTCONN;
++			return (-1);
++		}
++		if (entry->link_type != NG_HCI_LINK_ACL ||
++		    memcmp(&entry->bdaddr, remote, sizeof(*remote)) != 0)
++			continue;
++		if (entry->state != NG_HCI_CON_OPEN || entry->con_handle > 0x0eff ||
++		    entry->encryption_mode > NG_HCI_ENCRYPTION_MODE_ALL ||
++		    (selected && entry->con_handle != *handle)) {
++			errno = ENOTCONN;
++			return (-1);
++		}
++		*handle = entry->con_handle;
++		*encryption = entry->encryption_mode;
++		matches++;
++	}
++	if (matches != 1) {
++		errno = ENOTCONN;
++		return (-1);
++	}
++	return (0);
++}
++
++static int
++hfp_security_event(struct hfp_security_exchange *exchange,
++    const uint8_t *packet, size_t length)
++{
++	const uint8_t *p;
++	uint8_t event, completion;
++
++	if (length < 3 || packet[0] != NG_HCI_EVENT_PKT ||
++	    length != (size_t)packet[2] + 3) {
++		errno = EPROTO;
++		return (-1);
++	}
++	p = packet + 3;
++	event = packet[1];
++	completion = exchange->opcode == HFP_AUTH_OPCODE ?
++	    NG_HCI_EVENT_AUTH_COMPL : NG_HCI_EVENT_ENCRYPTION_CHANGE;
++	if (event == NG_HCI_EVENT_COMMAND_STATUS) {
++		if (packet[2] != 4)
++			goto malformed;
++		if (hfp_get16(p + 2) != exchange->opcode)
++			return (0);
++		if (p[0] != 0)
++			goto refused;
++		exchange->status_seen = true;
++	} else if (event == NG_HCI_EVENT_DISCON_COMPL) {
++		if (packet[2] != 4)
++			goto malformed;
++		if (hfp_get16(p + 1) == exchange->handle) {
++			errno = ENOTCONN;
++			return (-1);
++		}
++	} else if (event == completion) {
++		if (packet[2] != (completion == NG_HCI_EVENT_AUTH_COMPL ? 3 : 4))
++			goto malformed;
++		if (hfp_get16(p + 1) != exchange->handle)
++			return (0);
++		if (p[0] != 0 || (completion == NG_HCI_EVENT_ENCRYPTION_CHANGE &&
++		    p[3] == 0))
++			goto refused;
++		if (completion == NG_HCI_EVENT_ENCRYPTION_CHANGE && p[3] > 2)
++			goto malformed;
++		exchange->completion_seen = true;
++	}
++	return (exchange->status_seen && exchange->completion_seen ? 1 : 0);
++malformed:
++	errno = EPROTO;
++	return (-1);
++refused:
++	errno = EACCES;
++	return (-1);
++}
++
++static int
++hfp_security_wait(short events, int64_t deadline)
++{
++	struct pollfd fd;
++
++	for (;;) {
++		memset(&fd, 0, sizeof(fd));
++		fd.fd = hfp.security_fd;
++		fd.events = events;
++		if (hfp_poll(&fd, 1, deadline) < 0)
++			return (-1);
++		if (fd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
++			errno = ECONNRESET;
++			return (-1);
++		}
++		if (fd.revents & events)
++			return (0);
++	}
++}
++
++static int
++hfp_security_command(const bdaddr_t *remote, uint16_t handle, uint16_t opcode)
++{
++	struct hfp_security_exchange exchange = { .opcode = opcode, .handle = handle };
++	struct iovec iov;
++	struct msghdr message;
++	uint8_t command[7], packet[260], encryption;
++	int64_t now, deadline;
++	size_t command_length;
++	ssize_t length;
++	unsigned int i;
++	int result;
++
++	if ((opcode != HFP_AUTH_OPCODE && opcode != HFP_ENCRYPT_OPCODE) ||
++	    handle > 0x0eff) {
++		errno = EINVAL;
++		return (-1);
++	}
++	/* Discard bounded stale metadata before submitting this operation. */
++	for (i = 0; i < 64; i++) {
++		if (hfp_cancelled() < 0)
++			return (-1);
++		length = recv(hfp.security_fd, packet, sizeof(packet), 0);
++		if (length < 0) {
++			if (errno == EAGAIN || errno == EWOULDBLOCK)
++				break;
++			if (errno == EINTR)
++				continue;
++			return (-1);
++		}
++		if (length == 0) {
++			errno = ECONNRESET;
++			return (-1);
++		}
++	}
++	if (i == 64) {
++		errno = EBUSY;
++		return (-1);
++	}
++	if (hfp_peer_acl(remote, &handle, &encryption, true) < 0)
++		return (-1);
++	now = hfp_now_ms();
++	if (now < 0)
++		return (-1);
++	deadline = now + (opcode == HFP_AUTH_OPCODE ? 20000 : 10000);
++	command[0] = NG_HCI_CMD_PKT;
++	command[1] = (uint8_t)opcode;
++	command[2] = (uint8_t)(opcode >> 8);
++	command[3] = opcode == HFP_AUTH_OPCODE ? 2 : 3;
++	command[4] = (uint8_t)handle;
++	command[5] = (uint8_t)(handle >> 8);
++	command[6] = 1; /* Encryption is only enabled, never disabled. */
++	command_length = 4 + command[3];
++	for (;;) {
++		if (hfp_security_wait(POLLOUT, deadline) < 0)
++			return (-1);
++		length = send(hfp.security_fd, command, command_length, 0);
++		if (length < 0) {
++			if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
++				continue;
++			return (-1);
++		}
++		if ((size_t)length != command_length) {
++			errno = EIO;
++			return (-1);
++		}
++		break;
++	}
++	for (i = 0; i < HFP_SECURITY_EVENTS; i++) {
++		if (hfp_security_wait(POLLIN, deadline) < 0)
++			return (-1);
++		memset(&message, 0, sizeof(message));
++		iov.iov_base = packet;
++		iov.iov_len = sizeof(packet);
++		message.msg_iov = &iov;
++		message.msg_iovlen = 1;
++		length = recvmsg(hfp.security_fd, &message, 0);
++		if (length < 0) {
++			if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
++				continue;
++			return (-1);
++		}
++		if (message.msg_flags & MSG_TRUNC) {
++			errno = EMSGSIZE;
++			return (-1);
++		}
++		result = hfp_security_event(&exchange, packet, (size_t)length);
++		if (result != 0)
++			return (result > 0 ? 0 : -1);
++	}
++	errno = EBUSY;
++	return (-1);
++}
++
++static int
++hfp_authenticate_acl(const bdaddr_t *remote)
++{
++	uint16_t handle = 0;
++	uint8_t encryption;
++
++	if (hfp_peer_acl(remote, &handle, &encryption, false) < 0)
++		return (-1);
++	if (encryption != 0)
++		return (hfp_cancelled());
++	if (hfp_security_command(remote, handle, HFP_AUTH_OPCODE) < 0 ||
++	    hfp_security_command(remote, handle, HFP_ENCRYPT_OPCODE) < 0 ||
++	    hfp_peer_acl(remote, &handle, &encryption, true) < 0)
++		return (-1);
++	if (encryption == 0) {
++		errno = EACCES;
++		return (-1);
++	}
++	return (hfp_cancelled());
++}
++
++static int
++hfp_secure_link(const bdaddr_t *remote, bdaddr_t *local)
++{
++	struct sockaddr_l2cap address;
++	struct bt_devfilter filter;
++	char name[HCI_DEVNAME_SIZE];
++	socklen_t length;
++	int flags, enabled = 1;
++
++	hfp.anchor_fd = hfp_socket(SOCK_SEQPACKET, BLUETOOTH_PROTO_L2CAP);
++	if (hfp.anchor_fd < 0)
++		return (-1);
++	memset(&address, 0, sizeof(address));
++	address.l2cap_len = sizeof(address);
++	address.l2cap_family = AF_BLUETOOTH;
++	if (bind(hfp.anchor_fd, (struct sockaddr *)&address, sizeof(address)) < 0)
++		return (-1);
++	address.l2cap_psm = htole16(1); /* SDP creates an ACL without RFCOMM security. */
++	bdaddr_copy(&address.l2cap_bdaddr, remote);
++	if (hfp_connect(hfp.anchor_fd, (struct sockaddr *)&address, sizeof(address),
++	    HFP_CONNECT_MS, false) < 0)
++		return (-1);
++	length = sizeof(address);
++	if (getsockname(hfp.anchor_fd, (struct sockaddr *)&address, &length) < 0)
++		return (-1);
++	if (length != sizeof(address) || address.l2cap_family != AF_BLUETOOTH ||
++	    bdaddr_any(&address.l2cap_bdaddr)) {
++		errno = EPROTO;
++		return (-1);
++	}
++	bdaddr_copy(local, &address.l2cap_bdaddr);
++	if (!bt_devname(name, local))
++		return (-1);
++	hfp.security_fd = bt_devopen(name);
++	if (hfp.security_fd < 0)
++		return (-1);
++	flags = fcntl(hfp.security_fd, F_GETFL);
++	if (flags < 0 || fcntl(hfp.security_fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
++	    fcntl(hfp.security_fd, F_SETFD, FD_CLOEXEC) < 0 ||
++	    setsockopt(hfp.security_fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled,
++	    sizeof(enabled)) < 0)
++		return (-1);
++	memset(&filter, 0, sizeof(filter));
++	bt_devfilter_pkt_set(&filter, NG_HCI_EVENT_PKT);
++	bt_devfilter_evt_set(&filter, NG_HCI_EVENT_COMMAND_STATUS);
++	bt_devfilter_evt_set(&filter, NG_HCI_EVENT_AUTH_COMPL);
++	bt_devfilter_evt_set(&filter, NG_HCI_EVENT_ENCRYPTION_CHANGE);
++	bt_devfilter_evt_set(&filter, NG_HCI_EVENT_DISCON_COMPL);
++	if (bt_devfilter(hfp.security_fd, &filter, NULL) < 0 ||
++	    hfp_authenticate_acl(remote) < 0)
++		return (-1);
++	bt_devclose(hfp.security_fd);
++	hfp.security_fd = -1;
++	return (0);
++}
++
++static int
++hfp_initialize_control(void)
++{
++	struct pollfd fd;
++	int64_t now, deadline;
++
++	now = hfp_now_ms();
++	if (now < 0)
++		return (-1);
++	deadline = now + HFP_SLC_MS;
++	while (!hfp_control_is_ready(&hfp.control) || hfp.control_length != 0) {
++		hfp_control_pollfd(&fd);
++		if (hfp_poll(&fd, 1, deadline) < 0 ||
++		    hfp_service_control(fd.revents) < 0)
++			return (-1);
++	}
++	return (hfp_cancelled());
++}
++
++static int
++hfp_request(uint16_t opcode, void *parameters, size_t parameter_length,
++    void *reply, size_t reply_length, bool cleanup)
++{
++	struct bt_devreq request;
++
++	if (!cleanup && hfp_cancelled() < 0)
++		return (-1);
++	memset(&request, 0, sizeof(request));
++	/* A library response larger than rlen must not look like success. */
++	memset(reply, 0xff, reply_length);
++	request.opcode = opcode;
++	request.cparam = parameters;
++	request.clen = parameter_length;
++	request.rparam = reply;
++	request.rlen = reply_length;
++	if (bt_devreq(hfp.hci, &request, 1) < 0) {
++		warn("HFP controller request 0x%04x", opcode);
++		return (-1);
++	}
++	if (request.rlen != reply_length || ((uint8_t *)reply)[0] != 0) {
++		warnx("HFP controller request 0x%04x: reply length %zu, status 0x%02x",
++		    opcode, request.rlen, ((uint8_t *)reply)[0]);
++		errno = EPROTO;
++		return (-1);
++	}
++	return (0);
++}
++
++static int
++hfp_set_flow(uint8_t value, bool cleanup)
++{
++	ng_hci_write_sco_flow_control_cp parameters;
++	ng_hci_write_sco_flow_control_rp reply;
++
++	parameters.flow_control = value;
++	return (hfp_request(NG_HCI_OPCODE(NG_HCI_OGF_HC_BASEBAND,
++	    NG_HCI_OCF_WRITE_SCO_FLOW_CONTROL), &parameters, sizeof(parameters),
++	    &reply, sizeof(reply), cleanup));
++}
++
++static int
++hfp_controller_has_sco(void)
++{
++	struct ng_btsocket_hci_raw_con_list list;
++	uint32_t i;
++
++	memset(&list, 0, sizeof(list));
++	list.num_connections = NG_HCI_MAX_CON_NUM;
++	list.connections = hfp_connections;
++	if (ioctl(hfp.hci, SIOC_HCI_RAW_NODE_GET_CON_LIST, &list) < 0)
++		return (-1);
++	/* A full result could be truncated; do not infer an idle controller. */
++	if (list.num_connections >= NG_HCI_MAX_CON_NUM) {
++		errno = EOVERFLOW;
++		return (-1);
++	}
++	for (i = 0; i < list.num_connections; i++) {
++		if (list.connections[i].link_type != NG_HCI_LINK_ACL)
++			return (1);
++	}
++	return (0);
++}
++
++static int
++hfp_wait_sco_closed(void)
++{
++	int64_t now, deadline, remaining;
++	int result, timeout;
++
++	now = hfp_now_ms();
++	if (now < 0)
++		return (-1);
++	deadline = now + HFP_DISCONNECT_MS;
++	for (;;) {
++		result = hfp_controller_has_sco();
++		if (result <= 0)
++			return (result);
++		now = hfp_now_ms();
++		if (now < 0)
++			return (-1);
++		remaining = deadline - now;
++		if (remaining <= 0) {
++			errno = ETIMEDOUT;
++			return (-1);
++		}
++		timeout = remaining < HFP_POLL_MS ? (int)remaining : HFP_POLL_MS;
++		/* Cleanup also runs after an exit signal; complete rollback if possible. */
++		if (poll(NULL, 0, timeout) < 0 && errno != EINTR)
++			return (-1);
++	}
++}
++
++static int
++hfp_negotiate_msbc(void)
++{
++	struct pollfd fd;
++	int64_t deadline = hfp_now_ms();
++	if (deadline < 0 || hfp_control_request_msbc(&hfp.control,
++	    hfp_queue_response, &hfp) < 0 || hfp_flush_control() < 0)
++		return (-1);
++	deadline += HFP_SLC_MS;
++	while (!hfp.control.codec_ready || hfp.control_length != 0) {
++		hfp_control_pollfd(&fd);
++		if (hfp_poll(&fd, 1, deadline) < 0 ||
++		    hfp_service_control(fd.revents) < 0)
++			return (-1);
++	}
++	return (0);
++}
++
++static int
++hfp_prepare_controller(const bdaddr_t *local)
++{
++	ng_hci_read_local_commands_rp commands;
++	ng_hci_read_sco_flow_control_rp flow;
++	char name[HCI_DEVNAME_SIZE];
++	int result;
++
++	if (hfp_cancelled() < 0)
++		return (-1);
++	if (!bt_devname(name, local))
++		return (-1);
++	hfp.hci = bt_devopen(name);
++	if (hfp.hci < 0)
++		return (-1);
++	if (fcntl(hfp.hci, F_SETFD, FD_CLOEXEC) < 0)
++		return (-1);
++	/* This also refreshes the kernel's synchronous-command capability cache. */
++	if (hfp_request(NG_HCI_OPCODE(NG_HCI_OGF_INFO,
++	    NG_HCI_OCF_READ_LOCAL_COMMANDS), NULL, 0, &commands,
++	    sizeof(commands), false) < 0)
++		return (-1);
++	if (hfp_request(NG_HCI_OPCODE(NG_HCI_OGF_HC_BASEBAND,
++	    NG_HCI_OCF_READ_SCO_FLOW_CONTROL), NULL, 0, &flow,
++	    sizeof(flow), false) < 0)
++		return (-1);
++	if (flow.flow_control > 1) {
++		errno = EPROTO;
++		return (-1);
++	}
++	hfp.previous_flow = flow.flow_control;
++	if (flow.flow_control == 0) {
++		result = hfp_controller_has_sco();
++		if (result < 0)
++			return (-1);
++		if (result != 0) {
++			warnx("HFP cannot enable controller-wide SCO flow control "
++			    "while another synchronous connection exists");
++			errno = EBUSY;
++			return (-1);
++		}
++		/* Restore even if a reply is lost after the setting took effect. */
++		hfp.restore_flow = true;
++		if (hfp_set_flow(1, false) < 0)
++			return (-1);
++	}
++	return (hfp_cancelled());
++}
++
++static int
++hfp_queue_output(size_t length)
++{
++	size_t tail, amount, first;
++	uint8_t pcm[HFP_MSBC_PCM_BYTES] = { 0 };
++
++	if (length != HFP_MSBC_PACKET || length > hfp.mtu) {
++		errno = EPROTO;
++		return (-1);
++	}
++	if (hfp.output_count == HFP_OUTPUT_PACKETS) {
++		errno = ENOBUFS;
++		return (-1);
++	}
++	tail = (hfp.output_head + hfp.output_count) % HFP_OUTPUT_PACKETS;
++	hfp.output_length[tail] = (uint16_t)length;
++	/* Encode silence even when playback is disabled; zero bytes are not mSBC. */
++	if (hfp.playback) {
++		amount = sizeof(pcm) < hfp.playback_length ? sizeof(pcm) : hfp.playback_length;
++		first = HFP_PLAYBACK_BYTES - hfp.playback_head;
++		if (first > amount)
++			first = amount;
++		memcpy(pcm, hfp.playback_data + hfp.playback_head, first);
++		memcpy(pcm + first, hfp.playback_data, amount - first);
++		hfp.playback_head = (hfp.playback_head + amount) % HFP_PLAYBACK_BYTES;
++		hfp.playback_length -= amount;
++	}
++	if (hfp_msbc_encode(&hfp.codec, pcm, hfp.output[tail]) < 0)
++		return (-1);
++	hfp.output_count++;
++	return (0);
++}
++
++static int
++hfp_flush_output(void)
++{
++	ssize_t result;
++	size_t length;
++
++	while (hfp.output_count != 0) {
++		if (hfp_cancelled() < 0)
++			return (-1);
++		length = hfp.output_length[hfp.output_head];
++		result = send(hfp.sco, hfp.output[hfp.output_head], length, 0);
++		if (result < 0) {
++			if (errno == EINTR)
++				continue;
++			if (errno == EAGAIN || errno == EWOULDBLOCK)
++				return (0);
++			return (-1);
++		}
++		/* SOCK_SEQPACKET must accept the whole packet atomically. */
++		if ((size_t)result != length) {
++			errno = EIO;
++			return (-1);
++		}
++		hfp.output_head = (hfp.output_head + 1) % HFP_OUTPUT_PACKETS;
++		hfp.output_count--;
++	}
++	return (0);
++}
++
++static int
++hfp_prime_output(const char *name)
++{
++	(void)name;
++	/* One encoded silence frame starts the bidirectional receive cadence. */
++	if (hfp_queue_output(HFP_MSBC_PACKET) < 0)
++		return (-1);
++	return (hfp_flush_output());
++}
++
++/* The virtual_oss engine opens RX before TX and services both on one thread.
++ * Playback attaches to that capture-owned session; it never opens another
++ * SCO connection. All PCM must be copied before the shared host buffer is
++ * reused by the next capture transfer. */
++int
++hfp_play_open(const char *name, int samplerate, int *channels, int *format)
++{
++	bdaddr_t remote;
++	uint8_t channel;
++
++	if (!hfp.running || channels == NULL || format == NULL ||
++	    samplerate != 16000 || (*format & AFMT_S16_LE) == 0) {
++		warnx("HFP playback requires an active HFP input in the same "
++		    "virtual_oss instance, at 16000 Hz signed 16-bit audio");
++		errno = EINVAL;
++		return (-1);
++	}
++	if (hfp_cancelled() < 0)
++		return (-1);
++	if (hfp_endpoint(name, &remote, &channel) < 0)
++		return (-1);
++	if (memcmp(&remote, &hfp.remote, sizeof(remote)) != 0 ||
++	    channel != hfp.channel || hfp.playback) {
++		errno = EBUSY;
++		return (-1);
++	}
++	/* Some headsets keep their speaker muted for an unannounced audio link.
++	 * As with native desktop HFP gateways, announce the local voice session. */
++	if (hfp_control_set_call(&hfp.control, true, hfp_queue_response, &hfp) < 0 ||
++	    hfp_control_sync_speaker(&hfp.control, hfp_queue_response, &hfp) < 0 ||
++	    hfp_flush_control() < 0)
++		return (-1);
++	hfp.volume_sync_ms = hfp_now_ms();
++	if (hfp.volume_sync_ms < 0)
++		return (-1);
++	/* Headsets can need a second volume sync after their audio route settles.
++	 * Service this deadline from the normal capture loop without sleeping. */
++	hfp.volume_sync_ms += 1500;
++	hfp.playback_head = hfp.playback_length = 0;
++	hfp.playback = true;
++	*channels = 1;
++	*format = AFMT_S16_LE;
++	return (0);
++}
++
++void
++hfp_play_close(void)
++{
++	if (hfp.control.call_active && hfp.rfcomm >= 0 &&
++	    hfp_control_is_ready(&hfp.control)) {
++		/* Best effort during teardown: closing RFCOMM also ends the session.
++		 * Never delay SCO shutdown on an unavailable control peer. */
++		if (hfp_control_set_call(&hfp.control, false,
++		    hfp_queue_response, &hfp) == 0)
++			(void)hfp_flush_control();
++	}
++	hfp.playback = false;
++	hfp.volume_sync_ms = 0;
++	hfp.playback_head = hfp.playback_length = 0;
++	/* Discard queued encoded speech. New receive-paced packets encode silence. */
++	hfp.output_head = hfp.output_count = 0;
++}
++
++int
++hfp_play_transfer(const void *input, int length)
++{
++	size_t tail, first;
++
++	if (!hfp.running || !hfp.playback || input == NULL || length < 0 ||
++	    (length & 1) != 0) {
++		errno = EINVAL;
++		return (-1);
++	}
++	if (hfp_cancelled() < 0)
++		return (-1);
++	if ((size_t)length > HFP_PLAYBACK_BYTES - hfp.playback_length) {
++		/* Waiting here would prevent the same thread from receiving the
++		 * next SCO packet and draining this queue. Never drop or repeat PCM. */
++		errno = ENOBUFS;
++		return (-1);
++	}
++	tail = (hfp.playback_head + hfp.playback_length) % HFP_PLAYBACK_BYTES;
++	first = HFP_PLAYBACK_BYTES - tail;
++	if (first > (size_t)length)
++		first = (size_t)length;
++	memcpy(hfp.playback_data + tail, input, first);
++	memcpy(hfp.playback_data, (const uint8_t *)input + first, (size_t)length - first);
++	hfp.playback_length += (size_t)length;
++	return (length);
++}
++
++void
++hfp_close(void)
++{
++	int saved;
++
++	saved = errno;
++	hfp_play_close();
++	hfp.running = false;
++	if (hfp.sco >= 0) {
++		shutdown(hfp.sco, SHUT_RDWR);
++		close(hfp.sco);
++		hfp.sco = -1;
++	}
++	if (hfp.rfcomm >= 0) {
++		shutdown(hfp.rfcomm, SHUT_RDWR);
++		close(hfp.rfcomm);
++		hfp.rfcomm = -1;
++	}
++	if (hfp.anchor_fd >= 0)
++		close(hfp.anchor_fd);
++	if (hfp.security_fd >= 0)
++		bt_devclose(hfp.security_fd);
++	if (hfp.restore_flow) {
++		if (hfp.hci < 0)
++			warnx("HFP could not restore SCO flow control: controller unavailable");
++		else if (hfp.sco_submitted && !hfp.sco_connected)
++			warnx("HFP leaves SCO flow control enabled: a submitted audio "
++			    "connection may still complete after cancellation or failure");
++		else if (hfp_wait_sco_closed() < 0)
++			warn("HFP leaves SCO flow control enabled: cannot confirm that "
++			    "all synchronous connections have closed");
++		else if (hfp_set_flow(hfp.previous_flow, true) < 0)
++			warnx("HFP failed to restore controller SCO flow control to %u",
++			    hfp.previous_flow);
++	}
++	if (hfp.hci >= 0)
++		bt_devclose(hfp.hci);
++	if (hfp.signal_fd >= 0)
++		close(hfp.signal_fd);
++	hfp_msbc_close(&hfp.codec);
++	memset(&hfp, 0, sizeof(hfp));
++	hfp.rfcomm = hfp.sco = hfp.hci = hfp.signal_fd = -1;
++	hfp.anchor_fd = hfp.security_fd = -1;
++	errno = saved;
++}
++
++static int
++hfp_fail(const char *operation)
++{
++	int saved;
++
++	saved = errno != 0 ? errno : EIO;
++	if (saved != ECANCELED) {
++		errno = saved;
++		warn("HFP %s", operation);
++	}
++	hfp_close();
++	errno = saved;
++	return (-1);
++}
++
++int
++hfp_open(const char *name, int samplerate, int *channels, int *format)
++{
++	struct sockaddr_rfcomm control_address;
++	struct sockaddr_sco audio_address;
++	bdaddr_t remote, local;
++	socklen_t length;
++	uint8_t channel;
++	int codec = SCO_CODEC_MSBC, mtu;
++
++	hfp_close();
++	if (channels == NULL || format == NULL || samplerate != 16000 ||
++	    (*format & AFMT_S16_LE) == 0) {
++		warnx("HFP capture requires 16000 Hz signed 16-bit little-endian audio "
++		    "(-r 16000 -b 16)");
++		errno = EINVAL;
++		return (-1);
++	}
++	if (hfp_msbc_init(&hfp.codec) < 0)
++		return (hfp_fail("mSBC codec initialization"));
++	if (hfp_watch_signals() < 0)
++		return (hfp_fail("exit-signal observer"));
++	if (hfp_cancelled() < 0)
++		return (hfp_fail("capture cancellation"));
++	if (hfp_endpoint(name, &remote, &channel) < 0)
++		return (hfp_fail("endpoint; expected /dev/bluetooth/hfp/<host-or-address>/<channel 1..30>"));
++	if (hfp_secure_link(&remote, &local) < 0)
++		return (hfp_fail("peer ACL authentication/encryption; pair the headset "
++		    "and configure its stored key in hcsecd before capture"));
++	hfp_control_init(&hfp.control);
++	hfp.rfcomm = hfp_socket(SOCK_STREAM, BLUETOOTH_PROTO_RFCOMM);
++	if (hfp.rfcomm < 0)
++		return (hfp_fail("RFCOMM socket"));
++	memset(&control_address, 0, sizeof(control_address));
++	control_address.rfcomm_len = sizeof(control_address);
++	control_address.rfcomm_family = AF_BLUETOOTH;
++	bdaddr_copy(&control_address.rfcomm_bdaddr, &local);
++	if (bind(hfp.rfcomm, (struct sockaddr *)&control_address,
++	    sizeof(control_address)) < 0)
++		return (hfp_fail("RFCOMM bind"));
++	bdaddr_copy(&control_address.rfcomm_bdaddr, &remote);
++	control_address.rfcomm_channel = channel;
++	if (hfp_connect(hfp.rfcomm, (struct sockaddr *)&control_address,
++	    sizeof(control_address), HFP_CONNECT_MS, false) < 0)
++		return (hfp_fail("RFCOMM connection"));
++	length = sizeof(control_address);
++	if (getsockname(hfp.rfcomm, (struct sockaddr *)&control_address,
++	    &length) < 0)
++		return (hfp_fail("RFCOMM local address"));
++	if (length != sizeof(control_address) ||
++	    control_address.rfcomm_family != AF_BLUETOOTH ||
++	    bdaddr_any(&control_address.rfcomm_bdaddr)) {
++		errno = EPROTO;
++		return (hfp_fail("invalid RFCOMM local address"));
++	}
++	if (memcmp(&local, &control_address.rfcomm_bdaddr, sizeof(local)) != 0) {
++		errno = EPROTO;
++		return (hfp_fail("RFCOMM controller changed after ACL authentication"));
++	}
++	close(hfp.anchor_fd);
++	hfp.anchor_fd = -1;
++	if (hfp_initialize_control() < 0)
++		return (hfp_fail("service-level initialization"));
++	if (hfp_prepare_controller(&local) < 0)
++		return (hfp_fail("controller setup"));
++	if (hfp_announce_call() < 0)
++		return (hfp_fail("call announcement before SCO setup"));
++	if (hfp_settle_call_control() < 0)
++		return (hfp_fail("call control settling before SCO setup"));
++	if (hfp_negotiate_msbc() < 0)
++		return (hfp_fail("mSBC negotiation (CVSD fallback is disabled)"));
++	hfp.sco = hfp_socket(SOCK_SEQPACKET, BLUETOOTH_PROTO_SCO);
++	if (hfp.sco < 0)
++		return (hfp_fail("SCO socket"));
++	if (setsockopt(hfp.sco, SOL_SCO, SO_SCO_CODEC, &codec,
++	    sizeof(codec)) < 0)
++		return (hfp_fail("kernel mSBC/eSCO support"));
++	memset(&audio_address, 0, sizeof(audio_address));
++	audio_address.sco_len = sizeof(audio_address);
++	audio_address.sco_family = AF_BLUETOOTH;
++	bdaddr_copy(&audio_address.sco_bdaddr, &local);
++	if (bind(hfp.sco, (struct sockaddr *)&audio_address,
++	    sizeof(audio_address)) < 0)
++		return (hfp_fail("SCO bind"));
++	bdaddr_copy(&audio_address.sco_bdaddr, &remote);
++	if (hfp_connect(hfp.sco, (struct sockaddr *)&audio_address,
++	    sizeof(audio_address), HFP_SCO_CONNECT_MS, true) < 0)
++		return (hfp_fail("mSBC/T2 eSCO connection"));
++	length = sizeof(mtu);
++	if (getsockopt(hfp.sco, SOL_SCO, SO_SCO_MTU, &mtu, &length) < 0)
++		return (hfp_fail("eSCO MTU"));
++	if (length != sizeof(mtu) || mtu != HFP_MSBC_PACKET) {
++		errno = EPROTO;
++		return (hfp_fail("mSBC requires 60-byte HCI payloads"));
++	}
++	hfp.mtu = mtu;
++	if (hfp_prime_output(name) < 0)
++		return (hfp_fail("initial SCO silence"));
++	hfp.last_input_ms = hfp_now_ms();
++	if (hfp.last_input_ms < 0 || hfp_cancelled() < 0)
++		return (hfp_fail("capture start"));
++	*channels = 1;
++	*format = AFMT_S16_LE;
++	bdaddr_copy(&hfp.remote, &remote);
++	hfp.channel = channel;
++	hfp.running = true;
++	return (0);
++}
++
++static int
++hfp_read_packet(void)
++{
++	struct msghdr message;
++	struct iovec iov;
++	ssize_t length;
++	uint8_t packet[HFP_MSBC_PACKET] = { 0 };
++	union { struct cmsghdr align; uint8_t data[CMSG_SPACE(sizeof(int))]; } control;
++	struct cmsghdr *cmsg;
++	int status = -1, decoded;
++
++	memset(&message, 0, sizeof(message));
++	memset(&control, 0, sizeof(control));
++	message.msg_control = control.data;
++	message.msg_controllen = sizeof(control.data);
++	iov.iov_base = packet;
++	iov.iov_len = sizeof(packet);
++	message.msg_iov = &iov;
++	message.msg_iovlen = 1;
++	length = recvmsg(hfp.sco, &message, 0);
++	if (length < 0) {
++		if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
++			return (0);
++		return (-1);
++	}
++	if ((message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
++	    (length != 0 && length != HFP_MSBC_PACKET)) {
++		errno = EPROTO;
++		return (-1);
++	}
++	hfp.last_input_ms = hfp_now_ms();
++	if (hfp.last_input_ms < 0)
++		return (-1);
++	for (cmsg = CMSG_FIRSTHDR(&message); cmsg != NULL;
++	    cmsg = CMSG_NXTHDR(&message, cmsg)) {
++		if (cmsg->cmsg_level == SOL_SCO && cmsg->cmsg_type == SO_SCO_PKT_STATUS &&
++		    cmsg->cmsg_len == CMSG_LEN(sizeof(status)))
++			memcpy(&status, CMSG_DATA(cmsg), sizeof(status));
++	}
++	if (status < 0 || status > 3) {
++		errno = length == 0 ? ECONNRESET : EPROTO;
++		return (-1);
++	}
++	/* A controller can report a lost interval without any payload. It
++	 * still represents 120 samples of capture time and one TX opportunity. */
++	if (length == 0 && status == 0) {
++		errno = EPROTO;
++		return (-1);
++	}
++	decoded = hfp_msbc_decode(&hfp.codec, packet, status, hfp.input);
++	if (decoded < 0)
++		return (-1);
++	hfp.input_offset = 0;
++	hfp.input_length = decoded;
++	/* One outbound packet per received packet preserves the proven SCO
++	 * credit cadence. Playback underruns add silence only to the output;
++	 * the received microphone samples and aggregation remain untouched. */
++	if (hfp_queue_output(HFP_MSBC_PACKET) < 0)
++		return (-1);
++	return (hfp_flush_output());
++}
++
++int
++hfp_transfer(void *output, int length)
++{
++	struct pollfd fds[2];
++	uint8_t *destination = output;
++	size_t amount, completed = 0;
++	int64_t deadline, now;
++
++	if (!hfp.running || output == NULL || length < 0 || (length & 1) != 0) {
++		errno = EINVAL;
++		return (-1);
++	}
++	if (length == 0)
++		return (0);
++	for (;;) {
++		if (hfp.playback && hfp.volume_sync_ms != 0) {
++			now = hfp_now_ms();
++			if (now < 0)
++				return (hfp_fail("speaker synchronization clock"));
++			if (now >= hfp.volume_sync_ms) {
++				if (hfp_control_sync_speaker(&hfp.control,
++				    hfp_queue_response, &hfp) < 0)
++					return (hfp_fail("speaker volume synchronization"));
++				hfp.volume_sync_ms = 0;
++			}
++		}
++		hfp_control_pollfd(&fds[0]);
++		memset(&fds[1], 0, sizeof(fds[1]));
++		fds[1].fd = hfp.sco;
++		fds[1].events = hfp.input_length == 0 ? POLLIN : 0;
++		if (hfp.output_count != 0)
++			fds[1].events |= POLLOUT;
++		deadline = hfp.input_length == 0 ?
++		    hfp.last_input_ms + HFP_READ_STALL_MS : 0;
++		if (hfp_poll(fds, 2, deadline) < 0)
++			return (hfp_fail("capture wait"));
++		if (hfp_service_control(fds[0].revents) < 0)
++			return (hfp_fail("control connection during capture"));
++		if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
++			errno = ECONNRESET;
++			return (hfp_fail("SCO connection during capture"));
++		}
++		if ((fds[1].revents & POLLOUT) && hfp_flush_output() < 0)
++			return (hfp_fail("SCO silence output"));
++		if ((fds[1].revents & POLLIN) && hfp_read_packet() < 0)
++			return (hfp_fail("SCO audio packet"));
++		if (hfp.input_length != 0) {
++			amount = (size_t)length - completed;
++			if (amount > hfp.input_length)
++				amount = hfp.input_length;
++			memcpy(destination + completed,
++			    hfp.input + hfp.input_offset, amount);
++			hfp.input_offset += amount;
++			hfp.input_length -= amount;
++			completed += amount;
++			/* The host rate-limits each call using its full block size. */
++			if (completed == (size_t)length)
++				return (length);
++		}
++	}
++}
+--- hfp.h.orig
++++ hfp.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: BSD-2-Clause */
++
++#ifndef _VIRTUAL_OSS_HFP_H_
++#define	_VIRTUAL_OSS_HFP_H_
++
++#include <stdbool.h>
++
++/* The virtual_oss audio thread serializes all calls to this backend. */
++bool	hfp_is_endpoint(const char *);
++int	hfp_open(const char *, int, int *, int *);
++int	hfp_transfer(void *, int);
++void	hfp_close(void);
++int	hfp_play_open(const char *, int, int *, int *);
++int	hfp_play_transfer(const void *, int);
++void	hfp_play_close(void);
++
++#endif
+--- hfp_control.c.orig
++++ hfp_control.c
+@@ -0,0 +1,434 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 Oleg
++ */
++
++#include "hfp_control.h"
++
++#include <errno.h>
++#include <stdio.h>
++#include <string.h>
++#include <strings.h>
++
++#define	ALL_INDICATORS	((1U << HFP_CONTROL_INDICATORS) - 1)
++#define	CALL_INDICATORS	((1U << 0) | (1U << 1) | (1U << 6))
++
++static const char response_ok[] = "\r\nOK\r\n";
++static const char response_error[] = "\r\nERROR\r\n";
++static const char response_features[] = "\r\n+BRSF: 512\r\n\r\nOK\r\n";
++static const char response_indicators[] =
++    "\r\n+CIND: (\"call\",(0-1)),(\"callsetup\",(0-3)),"
++    "(\"service\",(0-1)),(\"signal\",(0-5)),"
++    "(\"roam\",(0-1)),(\"battchg\",(0-5)),(\"callheld\",(0-2))"
++    "\r\n\r\nOK\r\n";
++/* No cellular network is emulated. Duplex audio represents a local voice call. */
++static const char response_status[] =
++    "\r\n+CIND: 0,0,0,0,0,5,0\r\n\r\nOK\r\n";
++static const char response_call_status[] =
++    "\r\n+CIND: 1,0,0,0,0,5,0\r\n\r\nOK\r\n";
++static const char response_current_call[] =
++    "\r\n+CLCC: 1,0,0,0,0\r\n\r\nOK\r\n";
++
++static const char *
++skip_space(const char *p)
++{
++	while (*p == ' ' || *p == '\t')
++		p++;
++	return (p);
++}
++
++static bool
++parse_uint(const char **cursor, uint32_t *value)
++{
++	const char *p;
++	uint32_t n, digit;
++
++	p = skip_space(*cursor);
++	if (*p < '0' || *p > '9')
++		return (false);
++	n = 0;
++	do {
++		digit = (uint32_t)(*p++ - '0');
++		if (n > (UINT32_MAX - digit) / 10)
++			return (false);
++		n = n * 10 + digit;
++	} while (*p >= '0' && *p <= '9');
++	*cursor = skip_space(p);
++	*value = n;
++	return (true);
++}
++
++static bool
++single_uint(const char *p, uint32_t maximum, uint32_t *value)
++{
++	return (parse_uint(&p, value) && *p == '\0' && *value <= maximum);
++}
++
++static bool
++take_comma(const char **cursor)
++{
++	const char *p;
++
++	p = skip_space(*cursor);
++	if (*p != ',')
++		return (false);
++	*cursor = skip_space(p + 1);
++	return (true);
++}
++
++/* Only mode 3 and indicator reporting are meaningful to this AG. */
++static bool
++parse_cmer(const char *p, bool *enabled)
++{
++	uint32_t mode, ignored, ind;
++	unsigned int i;
++
++	if (!parse_uint(&p, &mode) || mode != 3 || !take_comma(&p))
++		return (false);
++	for (i = 0; i < 2; i++) {
++		if (*p != ',' && (!parse_uint(&p, &ignored) || ignored != 0))
++			return (false);
++		if (!take_comma(&p))
++			return (false);
++	}
++	if (!parse_uint(&p, &ind) || ind > 1)
++		return (false);
++	if (*p != '\0' && (!take_comma(&p) ||
++	    !single_uint(p, 1, &ignored)))
++		return (false);
++	*enabled = ind != 0;
++	return (true);
++}
++
++static bool
++parse_bia(const char *p, uint32_t *mask)
++{
++	uint32_t value, result;
++	unsigned int i;
++
++	result = *mask;
++	for (i = 0; i < HFP_CONTROL_INDICATORS; i++) {
++		p = skip_space(p);
++		if (*p != ',' && *p != '\0') {
++			if (!parse_uint(&p, &value) || value > 1)
++				return (false);
++			if (value != 0)
++				result |= 1U << i;
++			else
++				result &= ~(1U << i);
++		}
++		if (*p == '\0')
++			break;
++		if (!take_comma(&p))
++			return (false);
++	}
++	/* HFP requires excess parameters to be ignored. */
++	*mask = result | CALL_INDICATORS;
++	return (true);
++}
++
++static int
++emit_response(struct hfp_control *control, hfp_control_emit_t emit,
++    void *context, const char *response)
++{
++	if (emit(context, response, strlen(response)) != 0) {
++		control->failed = true;
++		return (-1);
++	}
++	return (0);
++}
++
++static bool
++command_is(const char *line, const char *command)
++{
++	return (strcasecmp(line, command) == 0);
++}
++
++static const char *
++command_arg(const char *line, const char *command)
++{
++	size_t length;
++
++	length = strlen(command);
++	if (strncasecmp(line, command, length) != 0)
++		return (NULL);
++	return (skip_space(line + length));
++}
++
++static int
++process_command(struct hfp_control *control, hfp_control_emit_t emit,
++    void *context)
++{
++	const char *p, *line;
++	char *end;
++	uint32_t value, mask, mode, format;
++	bool enabled;
++
++	line = skip_space(control->line);
++	end = control->line + strlen(control->line);
++	while (end > line && (end[-1] == ' ' || end[-1] == '\t'))
++		*--end = '\0';
++	if (*line == '\0')
++		return (0);
++	if (command_is(line, "AT"))
++		return (emit_response(control, emit, context, response_ok));
++	if ((p = command_arg(line, "AT+BRSF=")) != NULL) {
++		if (!single_uint(p, UINT32_MAX, &value))
++			goto error;
++		if (emit_response(control, emit, context, response_features) < 0)
++			return (-1);
++		control->hf_features = value;
++		control->brsf_seen = true;
++		return (0);
++	}
++	if (!control->brsf_seen)
++		goto error;
++	if ((p = command_arg(line, "AT+BAC=")) != NULL) {
++		bool msbc = false;
++		if (!(control->hf_features & (1U << 7)))
++			goto error;
++		do {
++			if (!parse_uint(&p, &value) || value > 255)
++				goto error;
++			if (value == 2)
++				msbc = true;
++			if (*p == '\0')
++				break;
++			if (!take_comma(&p))
++				goto error;
++		} while (true);
++		if (!msbc && control->codec_requested) {
++			control->failed = true;
++			errno = EOPNOTSUPP;
++			return (-1);
++		}
++		if (emit_response(control, emit, context, response_ok) < 0)
++			return (-1);
++		control->msbc_available = msbc;
++		return (0);
++	}
++	if (command_is(line, "AT+CIND=?")) {
++		if (emit_response(control, emit, context, response_indicators) < 0)
++			return (-1);
++		control->cind_test_seen = true;
++		return (0);
++	}
++	if (command_is(line, "AT+CIND?")) {
++		if (!control->cind_test_seen)
++			goto error;
++		if (emit_response(control, emit, context, control->call_active ?
++		    response_call_status : response_status) < 0)
++			return (-1);
++		control->cind_read_seen = true;
++		return (0);
++	}
++	if ((p = command_arg(line, "AT+CMER=")) != NULL) {
++		if (!control->cind_read_seen || !parse_cmer(p, &enabled))
++			goto error;
++		if (emit_response(control, emit, context, response_ok) < 0)
++			return (-1);
++		control->indicators_enabled = enabled;
++		if (enabled)
++			control->ready = true;
++		return (0);
++	}
++	if (!control->ready)
++		goto error;
++	if ((p = command_arg(line, "AT+BCS=")) != NULL) {
++		if (!control->codec_requested || control->codec_ready ||
++		    !single_uint(p, 255, &value) || value != 2)
++			goto error;
++		if (emit_response(control, emit, context, response_ok) < 0)
++			return (-1);
++		control->codec_ready = true;
++		return (0);
++	}
++	if (command_is(line, "AT+BCC")) {
++		if (control->codec_requested || !control->msbc_available)
++			goto error;
++		if (emit_response(control, emit, context, response_ok) < 0)
++			return (-1);
++		return (hfp_control_request_msbc(control, emit, context));
++	}
++	if ((p = command_arg(line, "AT+BIA=")) != NULL) {
++		mask = control->indicator_enabled;
++		if (!parse_bia(p, &mask))
++			goto error;
++		if (emit_response(control, emit, context, response_ok) < 0)
++			return (-1);
++		control->indicator_enabled = mask;
++		return (0);
++	}
++	if ((p = command_arg(line, "AT+VGM=")) != NULL) {
++		if (!single_uint(p, 15, &value))
++			goto error;
++		if (emit_response(control, emit, context, response_ok) < 0)
++			return (-1);
++		control->microphone_gain = (int)value;
++		return (0);
++	}
++	if ((p = command_arg(line, "AT+VGS=")) != NULL) {
++		if (!single_uint(p, 15, &value))
++			goto error;
++		if (emit_response(control, emit, context, response_ok) < 0)
++			return (-1);
++		control->speaker_gain = (int)value;
++		return (0);
++	}
++	if ((p = command_arg(line, "AT+CLIP=")) != NULL) {
++		if (!single_uint(p, 1, &value))
++			goto error;
++		if (emit_response(control, emit, context, response_ok) < 0)
++			return (-1);
++		control->clip_enabled = value != 0;
++		return (0);
++	}
++	if ((p = command_arg(line, "AT+CCWA=")) != NULL) {
++		if (!single_uint(p, 1, &value))
++			goto error;
++		if (emit_response(control, emit, context, response_ok) < 0)
++			return (-1);
++		control->ccwa_enabled = value != 0;
++		return (0);
++	}
++	if (command_is(line, "AT+CLCC"))
++		return (emit_response(control, emit, context, control->call_active ?
++		    response_current_call : response_ok));
++	if (command_is(line, "AT+CNUM"))
++		return (emit_response(control, emit, context, response_ok));
++	if ((p = command_arg(line, "AT+COPS=")) != NULL) {
++		if (!parse_uint(&p, &mode) || !take_comma(&p) ||
++		    !single_uint(p, 0, &format) || mode != 3)
++			goto error;
++		return (emit_response(control, emit, context, response_ok));
++	}
++
++error:
++	return (emit_response(control, emit, context, response_error));
++}
++
++int
++hfp_control_request_msbc(struct hfp_control *control,
++    hfp_control_emit_t emit, void *context)
++{
++	if (!hfp_control_is_ready(control) || !control->msbc_available) {
++		errno = EOPNOTSUPP;
++		return (-1);
++	}
++	if (control->codec_requested)
++		return (0);
++	if (emit_response(control, emit, context, "\r\n+BCS: 2\r\n") < 0)
++		return (-1);
++	control->codec_requested = true;
++	return (0);
++}
++
++void
++hfp_control_init(struct hfp_control *control)
++{
++	memset(control, 0, sizeof(*control));
++	control->indicator_enabled = ALL_INDICATORS;
++	control->microphone_gain = -1;
++	control->speaker_gain = -1;
++}
++
++int
++hfp_control_set_call(struct hfp_control *control, bool active,
++    hfp_control_emit_t emit, void *context)
++{
++	if (control == NULL || emit == NULL) {
++		errno = EINVAL;
++		return (-1);
++	}
++	if (!hfp_control_is_ready(control)) {
++		errno = ENOTCONN;
++		return (-1);
++	}
++	if (control->call_active == active)
++		return (0);
++	/* The call indicator is mandatory and cannot be disabled by AT+BIA.
++	 * Queue the transition before committing it, just like command replies. */
++	if (control->indicators_enabled && emit_response(control, emit, context,
++	    active ? "\r\n+CIEV: 2,2\r\n\r\n+CIEV: 2,3\r\n"
++	    "\r\n+CIEV: 1,1\r\n\r\n+CIEV: 2,0\r\n" :
++	    "\r\n+CIEV: 1,0\r\n") < 0)
++		return (-1);
++	control->call_active = active;
++	return (0);
++}
++
++int
++hfp_control_sync_speaker(struct hfp_control *control, hfp_control_emit_t emit,
++    void *context)
++{
++	char response[32];
++
++	if (control == NULL || emit == NULL) {
++		errno = EINVAL;
++		return (-1);
++	}
++	if (!hfp_control_is_ready(control)) {
++		errno = ENOTCONN;
++		return (-1);
++	}
++	/* HF feature bit 4 announces remote speaker volume control. Preserve
++	 * the HF's reported setting, including an explicit zero, and never
++	 * change microphone gain while bringing up headphone output. */
++	if ((control->hf_features & (1U << 4)) == 0 || control->speaker_gain < 0)
++		return (0);
++	(void)snprintf(response, sizeof(response), "\r\n+VGS: %d\r\n",
++	    control->speaker_gain);
++	return (emit_response(control, emit, context, response));
++}
++
++int
++hfp_control_feed(struct hfp_control *control, const void *data, size_t length,
++    hfp_control_emit_t emit, void *context)
++{
++	const unsigned char *bytes;
++	size_t i;
++	int result;
++
++	if (control == NULL || emit == NULL || (data == NULL && length != 0)) {
++		errno = EINVAL;
++		return (-1);
++	}
++	if (control->failed) {
++		errno = EPIPE;
++		return (-1);
++	}
++	bytes = data;
++	for (i = 0; i < length; i++) {
++		if (bytes[i] == '\r') {
++			control->line[control->line_length] = '\0';
++			if (control->discarding)
++				result = emit_response(control, emit, context,
++				    response_error);
++			else
++				result = process_command(control, emit, context);
++			control->line_length = 0;
++			control->discarding = false;
++			if (result < 0)
++				return (-1);
++		} else if (bytes[i] == '\n' && control->line_length == 0 &&
++		    !control->discarding) {
++			/* LF after a completed command is a separator, not input. */
++			continue;
++		} else if (control->discarding) {
++			continue;
++		} else if (control->line_length == HFP_CONTROL_LINE_MAX ||
++		    (bytes[i] < ' ' && bytes[i] != '\t') || bytes[i] > '~') {
++			control->discarding = true;
++		} else {
++			control->line[control->line_length++] = (char)bytes[i];
++		}
++	}
++	return (0);
++}
++
++bool
++hfp_control_is_ready(const struct hfp_control *control)
++{
++	return (control != NULL && control->ready && !control->failed);
++}
+--- hfp_control.h.orig
++++ hfp_control.h
+@@ -0,0 +1,55 @@
++/*-
++ * SPDX-License-Identifier: BSD-2-Clause
++ *
++ * Copyright (c) 2026 Oleg
++ */
++
++#ifndef _VIRTUAL_OSS_HFP_CONTROL_H_
++#define	_VIRTUAL_OSS_HFP_CONTROL_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define	HFP_CONTROL_LINE_MAX	512
++#define	HFP_CONTROL_INDICATORS	7
++
++/*
++ * The callback must accept the entire response, or return -1. It must not
++ * reenter this parser. A queuing callback must flush its queue before the
++ * runtime opens audio, even when hfp_control_is_ready() is already true.
++ */
++typedef int (*hfp_control_emit_t)(void *, const char *, size_t);
++
++struct hfp_control {
++	uint32_t hf_features;
++	uint32_t indicator_enabled;
++	int microphone_gain;
++	int speaker_gain;
++	bool clip_enabled;
++	bool ccwa_enabled;
++	bool indicators_enabled;
++	bool call_active;
++	bool brsf_seen;
++	bool cind_test_seen;
++	bool cind_read_seen;
++	bool ready;
++	bool msbc_available;
++	bool codec_requested;
++	bool codec_ready;
++	bool failed;
++	bool discarding;
++	size_t line_length;
++	char line[HFP_CONTROL_LINE_MAX + 1];
++};
++
++void	hfp_control_init(struct hfp_control *);
++int hfp_control_request_msbc(struct hfp_control *, hfp_control_emit_t, void *);
++/* An emitter failure requires connection teardown and reinitialization. */
++int	hfp_control_feed(struct hfp_control *, const void *, size_t,
++	    hfp_control_emit_t, void *);
++bool	hfp_control_is_ready(const struct hfp_control *);
++int	hfp_control_set_call(struct hfp_control *, bool, hfp_control_emit_t, void *);
++int	hfp_control_sync_speaker(struct hfp_control *, hfp_control_emit_t, void *);
++
++#endif
+--- hfp_msbc.c.orig
++++ hfp_msbc.c
+@@ -0,0 +1,144 @@
++/* SPDX-License-Identifier: BSD-2-Clause */
++#include "hfp_msbc.h"
++
++#include <errno.h>
++#include <string.h>
++#include <libavcodec/avcodec.h>
++#include <libavutil/opt.h>
++
++static const uint8_t h2_sequence[] = { 0x08, 0x38, 0xc8, 0xf8 };
++
++void
++hfp_msbc_close(struct hfp_msbc *s)
++{
++    avcodec_free_context(&s->encoder);
++    avcodec_free_context(&s->decoder);
++    av_frame_free(&s->tx_frame);
++    av_frame_free(&s->rx_frame);
++    av_packet_free(&s->tx_packet);
++    av_packet_free(&s->rx_packet);
++    memset(s, 0, sizeof(*s));
++    s->rx_sequence = -1;
++}
++
++int
++hfp_msbc_init(struct hfp_msbc *s)
++{
++    const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_SBC);
++    const AVCodec *dec = avcodec_find_decoder(AV_CODEC_ID_SBC);
++
++    memset(s, 0, sizeof(*s));
++    s->rx_sequence = -1;
++    if (enc == NULL || dec == NULL)
++        goto fail;
++    s->encoder = avcodec_alloc_context3(enc);
++    s->decoder = avcodec_alloc_context3(dec);
++    s->tx_frame = av_frame_alloc();
++    s->rx_frame = av_frame_alloc();
++    s->tx_packet = av_packet_alloc();
++    s->rx_packet = av_packet_alloc();
++    if (!s->encoder || !s->decoder || !s->tx_frame || !s->rx_frame ||
++        !s->tx_packet || !s->rx_packet)
++        goto fail;
++    s->encoder->sample_rate = 16000;
++    s->encoder->sample_fmt = AV_SAMPLE_FMT_S16;
++    s->encoder->bit_rate = 64000;
++    av_channel_layout_default(&s->encoder->ch_layout, 1);
++    s->decoder->sample_rate = 16000;
++    s->decoder->err_recognition = AV_EF_CRCCHECK | AV_EF_EXPLODE;
++    av_channel_layout_default(&s->decoder->ch_layout, 1);
++    if (av_opt_set_int(s->encoder->priv_data, "msbc", 1, 0) < 0 ||
++        avcodec_open2(s->encoder, enc, NULL) < 0 ||
++        s->encoder->frame_size != HFP_MSBC_SAMPLES ||
++        avcodec_open2(s->decoder, dec, NULL) < 0)
++        goto fail;
++    s->tx_frame->format = AV_SAMPLE_FMT_S16;
++    s->tx_frame->sample_rate = 16000;
++    s->tx_frame->nb_samples = HFP_MSBC_SAMPLES;
++    av_channel_layout_default(&s->tx_frame->ch_layout, 1);
++    if (av_frame_get_buffer(s->tx_frame, 0) < 0 ||
++        av_new_packet(s->rx_packet, 57) < 0)
++        goto fail;
++    return 0;
++fail:
++    hfp_msbc_close(s);
++    errno = EOPNOTSUPP;
++    return -1;
++}
++
++int
++hfp_msbc_encode(struct hfp_msbc *s, const uint8_t pcm[HFP_MSBC_PCM_BYTES],
++    uint8_t packet[HFP_MSBC_PACKET])
++{
++    if (av_frame_make_writable(s->tx_frame) < 0)
++        goto fail;
++    memcpy(s->tx_frame->data[0], pcm, HFP_MSBC_PCM_BYTES);
++    av_packet_unref(s->tx_packet);
++    if (avcodec_send_frame(s->encoder, s->tx_frame) < 0 ||
++        avcodec_receive_packet(s->encoder, s->tx_packet) < 0 ||
++        s->tx_packet->size != 57 || s->tx_packet->data[0] != 0xad ||
++        s->tx_packet->data[1] != 0 || s->tx_packet->data[2] != 0)
++        goto fail;
++    packet[0] = 1;
++    packet[1] = h2_sequence[s->tx_sequence++ & 3];
++    memcpy(packet + 2, s->tx_packet->data, 57);
++    packet[59] = 0;
++    s->encoded++;
++    return 0;
++fail:
++    errno = EIO;
++    return -1;
++}
++
++int
++hfp_msbc_decode(struct hfp_msbc *s, const uint8_t packet[HFP_MSBC_PACKET],
++    int status, uint8_t pcm[HFP_MSBC_MAX_PCM_BYTES])
++{
++    int sequence = -1;
++    unsigned gaps = 0;
++    size_t offset;
++
++    if (packet[0] == 1) {
++        for (unsigned i = 0; i < 4; ++i)
++            if (packet[1] == h2_sequence[i])
++                sequence = (int)i;
++    }
++    if (sequence >= 0) {
++        if (s->rx_sequence >= 0)
++            gaps = (sequence - s->rx_sequence) & 3;
++        s->rx_sequence = (sequence + 1) & 3;
++    } else if (s->rx_sequence >= 0)
++        s->rx_sequence = (s->rx_sequence + 1) & 3;
++    offset = gaps * HFP_MSBC_PCM_BYTES;
++    memset(pcm, 0, offset + HFP_MSBC_PCM_BYTES);
++    s->sequence_gaps += gaps;
++    s->concealed += gaps;
++    if (status != 0 || sequence < 0 || packet[2] != 0xad ||
++        packet[3] != 0 || packet[4] != 0)
++        goto conceal;
++    /* mSBC has fixed frame length. Supply the decoder with zero padding
++     * through av_new_packet, and demand exactly 120 mono 16-bit samples. */
++    if (av_packet_make_writable(s->rx_packet) < 0) {
++        errno = ENOMEM;
++        return -1;
++    }
++    memcpy(s->rx_packet->data, packet + 2, 57);
++    av_frame_unref(s->rx_frame);
++    if (avcodec_send_packet(s->decoder, s->rx_packet) < 0 ||
++        avcodec_receive_frame(s->decoder, s->rx_frame) < 0 ||
++        s->rx_frame->nb_samples != HFP_MSBC_SAMPLES ||
++        s->rx_frame->ch_layout.nb_channels != 1 ||
++        s->rx_frame->sample_rate != 16000 ||
++        (s->rx_frame->flags & AV_FRAME_FLAG_CORRUPT) != 0 ||
++        (s->rx_frame->format != AV_SAMPLE_FMT_S16 &&
++         s->rx_frame->format != AV_SAMPLE_FMT_S16P)) {
++        avcodec_flush_buffers(s->decoder);
++        goto conceal;
++    }
++    memcpy(pcm + offset, s->rx_frame->data[0], HFP_MSBC_PCM_BYTES);
++    s->decoded++;
++    return (int)(offset + HFP_MSBC_PCM_BYTES);
++conceal:
++    s->concealed++;
++    return (int)(offset + HFP_MSBC_PCM_BYTES);
++}
+--- hfp_msbc.h.orig
++++ hfp_msbc.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: BSD-2-Clause */
++#ifndef VOSS_HFP_MSBC_H
++#define VOSS_HFP_MSBC_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#define HFP_MSBC_PACKET 60
++#define HFP_MSBC_SAMPLES 120
++#define HFP_MSBC_PCM_BYTES 240
++#define HFP_MSBC_MAX_PCM_BYTES (4 * HFP_MSBC_PCM_BYTES)
++
++struct AVCodecContext;
++struct AVFrame;
++struct AVPacket;
++struct hfp_msbc {
++    struct AVCodecContext *encoder, *decoder;
++    struct AVFrame *tx_frame, *rx_frame;
++    struct AVPacket *tx_packet, *rx_packet;
++    unsigned tx_sequence;
++    int rx_sequence;
++    uint64_t encoded, decoded, concealed, sequence_gaps;
++};
++
++int hfp_msbc_init(struct hfp_msbc *);
++void hfp_msbc_close(struct hfp_msbc *);
++int hfp_msbc_encode(struct hfp_msbc *, const uint8_t [HFP_MSBC_PCM_BYTES],
++    uint8_t [HFP_MSBC_PACKET]);
++/* Exactly one HCI payload; returned PCM includes concealment for lost frames. */
++int hfp_msbc_decode(struct hfp_msbc *, const uint8_t [HFP_MSBC_PACKET], int,
++    uint8_t [HFP_MSBC_MAX_PCM_BYTES]);
++
++#endif

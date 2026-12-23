@@ -1,5 +1,6 @@
 PORTNAME=	virtual_oss_bluetooth
 DISTVERSION=	${OSVERSION}
+PORTREVISION=	16
 CATEGORIES=	audio
 DISTFILES=
 
@@ -12,6 +13,9 @@ LICENSE=	BSD2CLAUSE
 USES=		pathfix uidfix
 USE_LDCONFIG=	yes
 
+LIB_DEPENDS=	libavcodec.so:multimedia/ffmpeg \
+		libavutil.so:multimedia/ffmpeg
+
 OPTIONS_DEFINE=	LIBAV
 OPTIONS_DEFAULT=
 
@@ -23,18 +27,28 @@ LIBAV_LIB_DEPENDS=	libavdevice.so:multimedia/gstreamer1-libav \
 LIBAV_MAKE_ENV=		HAVE_LIBAV=YES
 
 MAKE_ENV=	LIBDIR=${PREFIX}/lib \
-		MAKEOBJDIRPREFIX=${WRKDIR}
+		MAKEOBJDIRPREFIX=${WRKDIR} \
+		SRCTOP=${SRC_BASE}
 
-WRKSRC=		${SRC_BASE}/lib/virtual_oss/bt
+# The copied build lacks src.libnames.mk; resolve its runtime libraries here.
+MAKE_ARGS=	LDADD="-lbluetooth -lsdp -lm -L${LOCALBASE}/lib -lavcodec -lavutil"
+
+WRKSRC=		${WRKDIR}/src/lib/virtual_oss/bt
 
 PLIST_FILES=	lib/virtual_oss/voss_bt.so
+
+# Patch an isolated copy: SRC_BASE may be a read-only Poudriere source tree.
+post-extract:
+	${MKDIR} ${WRKDIR}/src/lib
+	${CP} -R ${SRC_BASE}/lib/virtual_oss ${WRKDIR}/src/lib/
+	${CP} ${SRC_BASE}/lib/Makefile.inc ${WRKDIR}/src/lib/
 
 pre-install:
 	${MKDIR} ${STAGEDIR}${PREFIX}/lib/virtual_oss
 
 .include <bsd.port.pre.mk>
 
-.if !exists(${WRKSRC})
+.if !exists(${SRC_BASE}/lib/virtual_oss/bt)
 IGNORE=		requires FreeBSD source files in ${SRC_BASE}
 .endif
 
